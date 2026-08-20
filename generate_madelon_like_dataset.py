@@ -67,8 +67,9 @@ def generate_madelon_like_dataset(
     n_clusters_per_class: int = 2,
     class_sep: float = 1.0,
     flip_y: float = 0.01,
+    shuffle_features: bool = True,
     random_state: int = 42,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Generate a Madelon-like dataset for feature selection.
 
     Args:
@@ -84,7 +85,11 @@ def generate_madelon_like_dataset(
         class_sep: Factor multiplying the hypercube size, controls class
             separability.
         flip_y: Fraction of labels randomly flipped to add label noise.
-        random_state: Seed for reproducibility.
+        shuffle_features: If True (default), randomly permute the feature
+            columns so the ground-truth features aren't all clustered at the
+            start of X. The returned index arrays are remapped to the
+            post-shuffle column positions, so they remain correct.
+        random_state: Seed for reproducibility (also seeds the column shuffle).
 
     Returns:
         X: Feature matrix of shape (n_samples, n_features), dtype float64.
@@ -92,6 +97,9 @@ def generate_madelon_like_dataset(
         gt_indices: Sorted ground-truth indices (informative + redundant +
             repeated features), shape (n_informative + n_redundant + n_repeated,),
             dtype int64.
+        informative_indices: Sorted informative feature indices, dtype int64.
+        redundant_indices: Sorted redundant feature indices, dtype int64.
+        repeated_indices: Sorted repeated feature indices, dtype int64.
     """
     _validate_inputs(
         n_samples,
@@ -105,8 +113,9 @@ def generate_madelon_like_dataset(
         flip_y,
     )
 
-    # shuffle=False keeps features ordered as [informative | redundant | repeated | noise],
-    # so the ground-truth support is simply the first block of columns.
+    # shuffle=False keeps features ordered as [informative | redundant | repeated | noise]
+    # coming out of make_classification, so we can slice the ground-truth blocks by
+    # position before optionally shuffling the columns ourselves below.
     x_matrix, y = make_classification(
         n_samples=n_samples,
         n_features=n_features,
@@ -120,10 +129,39 @@ def generate_madelon_like_dataset(
         shuffle=False,
         random_state=random_state,
     )
+    x_matrix = np.asarray(x_matrix, dtype=np.float64)
 
-    gt_indices = np.arange(n_informative + n_redundant + n_repeated, dtype=np.int64)
+    redundant_stop = n_informative + n_redundant
+    repeated_stop = redundant_stop + n_repeated
+    informative_indices = np.arange(n_informative, dtype=np.int64)
+    redundant_indices = np.arange(n_informative, redundant_stop, dtype=np.int64)
+    repeated_indices = np.arange(redundant_stop, repeated_stop, dtype=np.int64)
+    gt_indices = np.arange(repeated_stop, dtype=np.int64)
 
-    return np.asarray(x_matrix, dtype=np.float64), np.asarray(y, dtype=np.int64), gt_indices
+    if shuffle_features:
+        rng = np.random.RandomState(random_state)
+        perm = rng.permutation(n_features)
+        x_matrix = x_matrix[:, perm]
+
+        # inverse_perm[old_column] = new_column, so we can remap the ground-truth
+        # index blocks (computed above in pre-shuffle column space) to where they
+        # actually ended up after permuting X's columns.
+        inverse_perm = np.empty(n_features, dtype=np.int64)
+        inverse_perm[perm] = np.arange(n_features, dtype=np.int64)
+
+        informative_indices = np.sort(inverse_perm[informative_indices])
+        redundant_indices = np.sort(inverse_perm[redundant_indices])
+        repeated_indices = np.sort(inverse_perm[repeated_indices])
+        gt_indices = np.sort(inverse_perm[gt_indices])
+
+    return (
+        x_matrix,
+        np.asarray(y, dtype=np.int64),
+        gt_indices,
+        informative_indices,
+        redundant_indices,
+        repeated_indices,
+    )
 
 
 def _default_output_name(n_samples: int, n_features: int, n_informative: int) -> str:
@@ -169,7 +207,7 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
 
-    x_matrix, y, gt_indices = generate_madelon_like_dataset(
+    x_matrix, y, gt_indices, informative_indices, redundant_indices, repeated_indices = generate_madelon_like_dataset(
         n_samples=args.n_samples,
         n_features=args.n_features,
         n_informative=args.n_informative,
@@ -194,11 +232,16 @@ def main() -> None:
         X=x_matrix,
         y=y,
         gt_indices=gt_indices,
+        informative_indices=informative_indices,
+        redundant_indices=redundant_indices,
+        repeated_indices=repeated_indices,
+        active_indices=gt_indices,
         n_samples=np.int64(args.n_samples),
         n_features=np.int64(args.n_features),
         n_informative=np.int64(args.n_informative),
         n_redundant=np.int64(args.n_redundant),
         n_repeated=np.int64(args.n_repeated),
+        n_active_features=np.int64(gt_indices.size),
         n_classes=np.int64(args.n_classes),
         n_clusters_per_class=np.int64(args.n_clusters_per_class),
         class_sep=np.float64(args.class_sep),

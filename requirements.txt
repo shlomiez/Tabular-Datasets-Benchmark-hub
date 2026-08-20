@@ -11,3 +11,5 @@ tqdm
 PyYAML
 h5py
 torchvision
+python-docx
+optuna
