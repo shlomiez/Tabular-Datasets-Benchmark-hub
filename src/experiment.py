@@ -239,14 +239,16 @@ def run_fold_experiment(
     if evaluation_mode not in {"full", "selector_only"}:
         raise ValueError("evaluation_mode must be either 'full' or 'selector_only'.")
 
+    peel = None
     if use_peeling:
         from src.peeling import peeling_procedure
-        X_train, y_train, peeling_status = peeling_procedure(
+        peel = peeling_procedure(
             X_train, y_train, X_test, y_test,
             tau=peeling_tau,
             low_auc_threshold=peeling_low_auc_threshold,
             random_state=random_state
         )
+        X_train, y_train = peel["X_star"], peel["y_star"]
 
     X_train_scaled, X_test_scaled = prepare_fold_arrays(X_train, X_test)
 
@@ -431,6 +433,13 @@ def run_fold_experiment(
         "dataset": dataset_name,
         "fold": fold_index,
         "p": p,
+        "peeling_status": peel["final_status"] if use_peeling else None,
+        "peeling_d_star": peel["d_star"] if use_peeling else np.nan,
+        "peeling_hd_auc": peel["peeled_hd_score"] if use_peeling else np.nan,
+        "peeling_fs_auc": peel["peeled_fs_score"] if use_peeling else np.nan,
+        "peeling_best_fs_algo": peel["best_fs_algo"] if use_peeling else None,
+        "peeling_low_t": peel["LowT"] if use_peeling else np.nan,
+        "peeling_train_size": len(y_train) if use_peeling else p,
         "stg_k": stg_k,
         "lspin_k": lspin_k,
         "feature_selection_method": feature_selection_method,
