@@ -4,11 +4,12 @@
 Unlike run_madelon_easiness_optuna.py (which tunes n_redundant/n_repeated alongside
 n_informative), this script fixes n_redundant=0 and n_repeated=0 so the active
 feature set is exactly the informative feature set -- eliminating the
-auc_gt_all vs auc_gt_info gap caused by redundant/repeated columns. It searches
-n_samples, n_features, n_informative, and class_sep for a configuration whose
-baseline (all-feature) ExtraTrees AUC clears a hardness-free target (>0.90),
-then reports the minimal-n_informative in-band trial as the winner so the
-resulting ground-truth support stays as small/clean as possible.
+auc_gt_all vs auc_gt_info gap caused by redundant/repeated columns. It searches only
+n_samples, n_features, and n_informative for a configuration whose baseline
+(all-feature) ExtraTrees AUC clears a hardness-free target (>0.90); class_sep is held
+fixed at CLASS_SEP (make_classification's own default, 1.0), not searched, then reports
+the minimal-n_informative in-band trial as the winner so the resulting ground-truth
+support stays as small/clean as possible.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from src.utils import set_global_seed
 N_CLASSES = 2
 N_CLUSTERS_PER_CLASS = 2
 FLIP_Y = 0.01
+CLASS_SEP = 1.0
 
 
 def _parse_args() -> argparse.Namespace:
@@ -46,11 +48,18 @@ def _parse_args() -> argparse.Namespace:
         description="Use Optuna to find an easy, redundancy-free Madelon-like dataset."
     )
     parser.add_argument("--trials", type=int, default=60)
-    parser.add_argument("--min-auc", type=float, default=0.90, help="Minimum acceptable baseline AUC_all.")
+    parser.add_argument("--min-auc", type=float, default=0.90, help="Minimum acceptable mean baseline AUC_all across --eval-seeds.")
     parser.add_argument("--min-informative", type=int, default=3)
     parser.add_argument("--max-informative", type=int, default=20)
     parser.add_argument("--train-size", type=float, default=0.5)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=42, help="Optuna sampler seed (search-control only).")
+    parser.add_argument(
+        "--eval-seeds",
+        nargs="+",
+        type=int,
+        default=[42, 43, 44],
+        help="Dataset/eval seeds each trial is scored on; the objective uses the mean AUC_all across these.",
+    )
     parser.add_argument("--output-root", type=str, default="output/madelon_redundancy_free_optuna")
     parser.add_argument(
         "--dataset-output",
@@ -81,7 +90,6 @@ def _generate_dataset(
     n_samples: int,
     n_features: int,
     n_informative: int,
-    class_sep: float,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     return generate_madelon_like_dataset(
@@ -92,7 +100,7 @@ def _generate_dataset(
         n_repeated=0,
         n_classes=N_CLASSES,
         n_clusters_per_class=N_CLUSTERS_PER_CLASS,
-        class_sep=class_sep,
+        class_sep=CLASS_SEP,
         flip_y=FLIP_Y,
         random_state=seed,
     )
@@ -104,6 +112,42 @@ def _evaluate_auc(X: np.ndarray, y: np.ndarray, seed: int, train_size: float) ->
         fit_etree_auc(X_train, y_train, X_test, y_test, seed),
         fit_etree_auc(X_train, y_train, X_train, y_train, seed),
     )
+
+
+def _evaluate_config_multi_seed(
+    n_samples: int,
+    n_features: int,
+    n_informative: int,
+    eval_seeds: list[int],
+    train_size: float,
+) -> dict[str, Any]:
+    """Regenerate the dataset per eval seed and score AUC_all on each, mean/std across seeds.
+
+    Mirrors the spiked/xor/madelon hardening tracks: every seed gets its own fresh draw
+    (not just a different train/test split of one fixed draw), so "consistently high across
+    3 evaluation seeds" reflects genuine sampling variability, not just split variability.
+    """
+    auc_all_per_seed: list[float] = []
+    auc_train_per_seed: list[float] = []
+    for eval_seed in eval_seeds:
+        X, y, gt_indices, informative_indices, _, _ = _generate_dataset(
+            n_samples, n_features, n_informative, eval_seed
+        )
+        assert set(gt_indices.tolist()) == set(informative_indices.tolist())
+        auc_all, auc_train = _evaluate_auc(X, y, eval_seed, train_size)
+        auc_all_per_seed.append(auc_all)
+        auc_train_per_seed.append(auc_train)
+
+    auc_all_arr = np.asarray(auc_all_per_seed, dtype=float)
+    auc_train_arr = np.asarray(auc_train_per_seed, dtype=float)
+    return {
+        "auc_all_mean": float(auc_all_arr.mean()),
+        "auc_all_std": float(auc_all_arr.std()),
+        "auc_train_mean": float(auc_train_arr.mean()),
+        "auc_train_std": float(auc_train_arr.std()),
+        "auc_all_per_seed": auc_all_per_seed,
+        "auc_train_per_seed": auc_train_per_seed,
+    }
 
 
 def _objective_score(auc_all: float, min_auc: float) -> float:
@@ -121,7 +165,6 @@ def _save_dataset(
     n_samples: int,
     n_features: int,
     n_informative: int,
-    class_sep: float,
     seed: int,
 ) -> None:
     np.savez_compressed(
@@ -141,7 +184,7 @@ def _save_dataset(
         n_active_features=np.int64(informative_indices.size),
         n_classes=np.int64(N_CLASSES),
         n_clusters_per_class=np.int64(N_CLUSTERS_PER_CLASS),
-        class_sep=np.float64(class_sep),
+        class_sep=np.float64(CLASS_SEP),
         flip_y=np.float64(FLIP_Y),
         seed=np.int64(seed),
     )
@@ -182,31 +225,32 @@ def main() -> None:
     study = optuna.create_study(direction="minimize", sampler=sampler)
 
     def objective(trial: optuna.Trial) -> float:
-        n_samples = trial.suggest_int("n_samples", 200, 500, step=50)
-        n_features = trial.suggest_int("n_features", 1000, 5000, step=500)
+        n_samples = trial.suggest_int("n_samples", 200, 3000, step=100)
+        n_features = trial.suggest_int("n_features", 100, 5000, step=100)
         n_informative = trial.suggest_int("n_informative", args.min_informative, args.max_informative)
-        class_sep = trial.suggest_float("class_sep", 0.5, 3.0)
 
-        X, y, gt_indices, informative_indices, _, _ = _generate_dataset(
-            n_samples, n_features, n_informative, class_sep, args.seed
+        # Scored on the MEAN AUC_all across all --eval-seeds (default 42/43/44), each a
+        # fresh dataset draw -- a config only "qualifies" if it is consistently easy, not
+        # just easy for one lucky seed. class_sep is fixed at CLASS_SEP, not searched.
+        multi_seed = _evaluate_config_multi_seed(
+            n_samples, n_features, n_informative, args.eval_seeds, args.train_size
         )
-        auc_all, auc_train = _evaluate_auc(X, y, args.seed, args.train_size)
-        # Sanity check baked into the generator: with n_redundant=n_repeated=0 the
-        # active set and the informative set must be identical by construction.
-        assert set(gt_indices.tolist()) == set(informative_indices.tolist())
+        auc_all_mean = multi_seed["auc_all_mean"]
 
-        score = _objective_score(auc_all, args.min_auc)
+        score = _objective_score(auc_all_mean, args.min_auc)
         trial_rows.append(
             {
                 "trial": trial.number,
                 "n_samples": n_samples,
                 "n_features": n_features,
                 "n_informative": n_informative,
-                "class_sep": class_sep,
-                "auc_all": auc_all,
-                "auc_train": auc_train,
+                "auc_all": auc_all_mean,
+                "auc_all_std": multi_seed["auc_all_std"],
+                "auc_train": multi_seed["auc_train_mean"],
+                "auc_train_std": multi_seed["auc_train_std"],
+                "auc_all_per_seed": multi_seed["auc_all_per_seed"],
                 "objective_score": score,
-                "meets_target": auc_all >= args.min_auc,
+                "meets_target": auc_all_mean >= args.min_auc,
             }
         )
         return score
@@ -228,7 +272,6 @@ def main() -> None:
         "n_samples": int(selected["n_samples"]),
         "n_features": int(selected["n_features"]),
         "n_informative": int(selected["n_informative"]),
-        "class_sep": float(selected["class_sep"]),
     }
     X, y, gt_indices, informative_indices, redundant_indices, repeated_indices = _generate_dataset(
         **selected_params, seed=args.seed
@@ -253,7 +296,6 @@ def main() -> None:
         n_samples=selected_params["n_samples"],
         n_features=selected_params["n_features"],
         n_informative=selected_params["n_informative"],
-        class_sep=selected_params["class_sep"],
         seed=args.seed,
     )
 
@@ -267,12 +309,16 @@ def main() -> None:
             "n_classes": N_CLASSES,
             "n_clusters_per_class": N_CLUSTERS_PER_CLASS,
             "flip_y": FLIP_Y,
+            "class_sep": CLASS_SEP,
         },
-        "target": {"min_auc": args.min_auc},
+        "target": {"min_auc": args.min_auc, "eval_seeds": args.eval_seeds},
         "selected_parameters": selected_params,
         "selected_metrics": {
-            "auc_all": float(selected["auc_all"]),
-            "auc_train": float(selected["auc_train"]),
+            "auc_all_mean": float(selected["auc_all"]),
+            "auc_all_std": float(selected["auc_all_std"]),
+            "auc_all_per_seed": selected["auc_all_per_seed"],
+            "auc_train_mean": float(selected["auc_train"]),
+            "auc_train_std": float(selected["auc_train_std"]),
             "objective_score": float(selected["objective_score"]),
         },
         "gt_size": int(gt_indices.size),
@@ -289,7 +335,10 @@ def main() -> None:
     print(f"- dataset_path: {dataset_path}")
     print(f"- selected_parameters: {selected_params}")
     print(f"- gt_size (n_informative == n_active_features): {gt_indices.size}")
-    print(f"- selected auc_all: {selected['auc_all']:.4f} (target >= {args.min_auc})")
+    print(
+        f"- selected auc_all: {selected['auc_all']:.4f} +/- {selected['auc_all_std']:.4f} "
+        f"across eval seeds {args.eval_seeds} (target mean >= {args.min_auc})"
+    )
     print(f"- selection_status: {selection_status}")
 
 

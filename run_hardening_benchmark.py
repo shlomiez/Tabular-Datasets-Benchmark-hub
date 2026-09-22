@@ -39,6 +39,7 @@ from src.hardening import (
     TICK_SIZE,
     TITLE_SIZE,
     HardeningConstraints,
+    adaptive_max_auc_all,
     build_subset_evaluator,
     evaluate_method_rows,
     json_default,
@@ -55,16 +56,28 @@ TRACKS = ("spiked", "xor", "madelon")
 MADELON_N_CLASSES = 2
 MADELON_N_CLUSTERS_PER_CLASS = 2
 MADELON_FLIP_Y = 0.01
+MADELON_CLASS_SEP = 1.0  # make_classification's own default; not Optuna-searched (see run_madelon_redundancy_free_optuna.py).
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the three-track multi-seed dataset-hardening benchmark.")
-    parser.add_argument("--track", choices=(*TRACKS, "all"), default="all")
+    parser.add_argument("--track", nargs="+", choices=(*TRACKS, "all"), default=["all"])
     parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
     parser.add_argument("--train-size", type=float, default=0.5)
     parser.add_argument("--fs-k-budget", type=int, default=50, help="Scenario A (budget-constrained) FS size k.")
+    parser.add_argument(
+        "--scenario-b-only",
+        action="store_true",
+        help="Drop Scenario A (k50) and only evaluate/report Scenario B (k=|GT|, exact-budget).",
+    )
     parser.add_argument("--tau", type=int, default=50)
-    parser.add_argument("--low-auc-threshold", type=float, default=0.70)
+    parser.add_argument(
+        "--low-auc-threshold",
+        type=float,
+        default=None,
+        help="Fixed HD/hardness AUC threshold. Default (None): computed adaptively per dataset as "
+        "min(0.70, round(max(baseline_auc_all, baseline_auc_after_fs) * 0.9, 2)), matching src.peeling's LowT.",
+    )
     parser.add_argument("--min-gt-auc", type=float, default=0.90)
     parser.add_argument("--min-dataset-size", type=int, default=50)
     parser.add_argument("--min-minority-ratio", type=float, default=0.40)
@@ -80,7 +93,18 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--spiked-p-features", type=int, default=5000)
     parser.add_argument("--spiked-n-spikes", type=int, default=5)
     parser.add_argument("--spiked-n-active-features", type=int, default=5)
-    parser.add_argument("--spiked-snr", type=float, default=2.0)
+    parser.add_argument("--spiked-snr", type=float, default=2.0, help="Used when --spiked-snr-values is omitted.")
+    parser.add_argument(
+        "--spiked-snr-values",
+        nargs="+",
+        type=float,
+        default=None,
+        help=(
+            "If given, sweep the spiked track's hardening pipeline over these SNR values "
+            "(one full Baseline/Peeling/SA/GA run per SNR x seed), tagging each row's "
+            "'sweep_value' column with its SNR. Omit for a single-SNR run at --spiked-snr."
+        ),
+    )
     parser.add_argument("--spiked-positive-rate", type=float, default=0.5)
 
     parser.add_argument("--xor-n-samples", type=int, default=200)
@@ -121,6 +145,7 @@ def _load_track_dataset(
     seed: int,
     args: argparse.Namespace,
     madelon_config: dict[str, Any] | None,
+    snr_override: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return (X, y, informative_indices, active_indices) for one track/seed."""
     if track == "spiked":
@@ -129,7 +154,7 @@ def _load_track_dataset(
             p_features=args.spiked_p_features,
             n_spikes=args.spiked_n_spikes,
             n_active_features=args.spiked_n_active_features,
-            snr=args.spiked_snr,
+            snr=snr_override if snr_override is not None else args.spiked_snr,
             positive_rate=args.spiked_positive_rate,
             random_state=seed,
         )
@@ -154,7 +179,7 @@ def _load_track_dataset(
             n_repeated=0,
             n_classes=MADELON_N_CLASSES,
             n_clusters_per_class=MADELON_N_CLUSTERS_PER_CLASS,
-            class_sep=madelon_config["class_sep"],
+            class_sep=madelon_config.get("class_sep", MADELON_CLASS_SEP),
             flip_y=MADELON_FLIP_Y,
             random_state=seed,
         )
@@ -172,56 +197,71 @@ def _run_seed(
     seed: int,
     args: argparse.Namespace,
     madelon_config: dict[str, Any] | None,
-    constraints: HardeningConstraints,
+    sweep_value: float | str = "single-config",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    X, y, informative_indices, active_indices = _load_track_dataset(track, seed, args, madelon_config)
+    snr_override = sweep_value if track == "spiked" and sweep_value != "single-config" else None
+    X, y, informative_indices, active_indices = _load_track_dataset(track, seed, args, madelon_config, snr_override)
     X_pool, X_test, y_pool, y_test = split_pool_test(X, y, seed, args.train_size)
 
     gt_size = int(active_indices.size)
-    fs_scenarios = [("k50", args.fs_k_budget), ("k_gt", gt_size)]
+    fs_scenarios = [("k_gt", gt_size)] if args.scenario_b_only else [("k50", args.fs_k_budget), ("k_gt", gt_size)]
 
     rows: list[dict[str, Any]] = []
     optimizer_rows: list[dict[str, Any]] = []
-    base_extra = {"track": track, "seed": seed}
+    base_extra = {"track": track, "seed": seed, "sweep_value": sweep_value}
 
-    rows.extend(
-        evaluate_method_rows(
-            "Baseline",
-            X_pool,
-            y_pool,
-            X_test,
-            y_test,
-            seed,
-            fs_scenarios,
-            informative_indices,
-            active_indices,
-            {**base_extra, "peeling_status": "not_run"},
-        )
+    baseline_rows = evaluate_method_rows(
+        "Baseline",
+        X_pool,
+        y_pool,
+        X_test,
+        y_test,
+        seed,
+        fs_scenarios,
+        informative_indices,
+        active_indices,
+        {**base_extra, "peeling_status": "not_run"},
     )
 
-    X_peeled, y_peeled, peeling_status = peeling_procedure(
+    low_auc_threshold = args.low_auc_threshold
+    if low_auc_threshold is None:
+        baseline_auc_all = baseline_rows[0]["auc_all"]
+        baseline_auc_after_fs = max(row["auc_after_fs"] for row in baseline_rows)
+        low_auc_threshold = adaptive_max_auc_all(baseline_auc_all, baseline_auc_after_fs)
+    constraints = HardeningConstraints(
+        max_auc_all=low_auc_threshold,
+        min_auc_gt=args.min_gt_auc,
+        min_dataset_size=args.min_dataset_size,
+        min_minority_ratio=args.min_minority_ratio,
+    )
+    for row in baseline_rows:
+        row["low_auc_threshold_resolved"] = low_auc_threshold
+    rows.extend(baseline_rows)
+
+    peel = peeling_procedure(
         X_train=X_pool,
         y_train=y_pool,
         X_test=X_test,
         y_test=y_test,
         tau=args.tau,
-        low_auc_threshold=args.low_auc_threshold,
+        low_auc_threshold=low_auc_threshold,
         random_state=seed,
     )
-    rows.extend(
-        evaluate_method_rows(
-            "Random Peeling",
-            X_peeled,
-            y_peeled,
-            X_test,
-            y_test,
-            seed,
-            fs_scenarios,
-            informative_indices,
-            active_indices,
-            {**base_extra, "peeling_status": peeling_status},
-        )
-    )
+    X_peeled, y_peeled, peeling_status = peel["X_star"], peel["y_star"], peel["final_status"]
+    for row in evaluate_method_rows(
+        "Random Peeling",
+        X_peeled,
+        y_peeled,
+        X_test,
+        y_test,
+        seed,
+        fs_scenarios,
+        informative_indices,
+        active_indices,
+        {**base_extra, "peeling_status": peeling_status},
+    ):
+        row["low_auc_threshold_resolved"] = low_auc_threshold
+        rows.append(row)
 
     evaluator = build_subset_evaluator(X_pool, y_pool, X_test, y_test, active_indices, seed, constraints)
     sa_result = optimize_simulated_annealing(
@@ -245,30 +285,31 @@ def _run_seed(
     for result in (sa_result, ga_result):
         selected = np.flatnonzero(np.asarray(result.best_w, dtype=np.uint8))
         X_sub, y_sub = X_pool[selected], y_pool[selected]
-        rows.extend(
-            evaluate_method_rows(
-                result.method,
-                X_sub,
-                y_sub,
-                X_test,
-                y_test,
-                seed,
-                fs_scenarios,
-                informative_indices,
-                active_indices,
-                {
-                    **base_extra,
-                    "peeling_status": "not_applicable",
-                    "optimizer_cost": float(result.best_eval.cost),
-                    "optimizer_selected_size": int(result.best_eval.selected_size),
-                    "optimizer_total_penalty": float(result.best_eval.total_penalty),
-                },
-            )
-        )
+        for row in evaluate_method_rows(
+            result.method,
+            X_sub,
+            y_sub,
+            X_test,
+            y_test,
+            seed,
+            fs_scenarios,
+            informative_indices,
+            active_indices,
+            {
+                **base_extra,
+                "peeling_status": "not_applicable",
+                "optimizer_cost": float(result.best_eval.cost),
+                "optimizer_selected_size": int(result.best_eval.selected_size),
+                "optimizer_total_penalty": float(result.best_eval.total_penalty),
+            },
+        ):
+            row["low_auc_threshold_resolved"] = low_auc_threshold
+            rows.append(row)
         optimizer_rows.append(
             {
                 "track": track,
                 "seed": seed,
+                "sweep_value": sweep_value,
                 "method": result.method,
                 "best": asdict(result.best_eval),
                 "best_feasible": asdict(result.best_feasible_eval) if result.best_feasible_eval else None,
@@ -283,14 +324,14 @@ def _summarize(results_df: pd.DataFrame) -> pd.DataFrame:
         "dataset_size_n",
         "auc_all",
         "fs_k",
-        "auc_fs",
+        "auc_after_fs",
         "precision_fs",
         "recall_fs",
         "f1_fs",
         "auc_gt_all",
         "auc_gt_info",
     ]
-    grouped = results_df.groupby(["track", "method", "fs_scenario"])
+    grouped = results_df.groupby(["track", "sweep_value", "method", "fs_scenario"])
     summary = grouped[metric_cols].agg(["mean", "std"])
     summary.columns = [f"{col}_{stat}" for col, stat in summary.columns]
     summary["n_seeds"] = grouped.size()
@@ -305,10 +346,12 @@ def _plot_track_comparison(summary: pd.DataFrame, track: str, output_path: Path)
     track_summary["method"] = pd.Categorical(
         track_summary["method"], categories=list(METHOD_STYLES.keys()), ordered=True
     )
-    scenarios = [("k50", "Scenario A: k=50 (budget)"), ("k_gt", "Scenario B: k=|GT| (exact match)")]
-    metrics = [("auc_fs", "AUC after FS"), ("precision_fs", "Precision FS"), ("recall_fs", "Recall FS"), ("f1_fs", "F1 FS")]
+    all_scenarios = [("k50", "Scenario A: k=50 (budget)"), ("k_gt", "Scenario B: k=|GT| (exact match)")]
+    present_keys = set(track_summary["fs_scenario"].unique())
+    scenarios = [s for s in all_scenarios if s[0] in present_keys]
+    metrics = [("auc_after_fs", "AUC after FS"), ("precision_fs", "Precision FS"), ("recall_fs", "Recall FS"), ("f1_fs", "F1 FS")]
 
-    fig, axes = plt.subplots(2, len(metrics), figsize=(6 * len(metrics), 10))
+    fig, axes = plt.subplots(len(scenarios), len(metrics), figsize=(6 * len(metrics), 5 * len(scenarios)), squeeze=False)
     for row_idx, (scenario_key, scenario_title) in enumerate(scenarios):
         part = track_summary.loc[track_summary["fs_scenario"] == scenario_key].sort_values("method")
         x_positions = np.arange(len(part))
@@ -333,32 +376,92 @@ def _plot_track_comparison(summary: pd.DataFrame, track: str, output_path: Path)
     plt.close(fig)
 
 
+def _plot_snr_sweep(summary: pd.DataFrame, track: str, output_path: Path) -> None:
+    """Line-plot each method's metrics across the SNR sweep (Scenario B only)."""
+    track_summary = summary.loc[(summary["track"] == track) & (summary["fs_scenario"] == "k_gt")].copy()
+    if track_summary.empty:
+        return
+    track_summary["sweep_value"] = pd.to_numeric(track_summary["sweep_value"], errors="coerce")
+    metrics = [
+        ("auc_all", "AUC_all (baseline, no FS)"),
+        ("auc_after_fs", "AUC_AFTER_FS"),
+        ("precision_fs", "Precision_FS"),
+        ("recall_fs", "Recall_FS"),
+        ("f1_fs", "F1_FS"),
+    ]
+    methods = [m for m in METHOD_STYLES if m in track_summary["method"].unique()]
+
+    fig, axes = plt.subplots(1, len(metrics), figsize=(6 * len(metrics), 5), squeeze=False)
+    axes = axes[0]
+    for col_idx, (metric_key, metric_title) in enumerate(metrics):
+        axis = axes[col_idx]
+        for method in methods:
+            part = track_summary.loc[track_summary["method"] == method].sort_values("sweep_value")
+            style = METHOD_STYLES.get(method, {"color": "tab:gray", "marker": "o"})
+            means = part[f"{metric_key}_mean"].to_numpy(dtype=float)
+            stds = part[f"{metric_key}_std"].fillna(0.0).to_numpy(dtype=float)
+            axis.errorbar(
+                part["sweep_value"],
+                means,
+                yerr=stds,
+                label=method,
+                color=style["color"],
+                marker=style["marker"],
+                linewidth=3,
+                markersize=8,
+                capsize=4,
+            )
+        axis.set_xscale("log")
+        axis.set_title(metric_title, fontsize=TITLE_SIZE - 2, fontweight="bold")
+        axis.set_xlabel("SNR", fontsize=LABEL_SIZE)
+        axis.set_ylim(-0.02, 1.05)
+        axis.grid(True, alpha=0.3)
+        axis.tick_params(axis="both", labelsize=TICK_SIZE)
+        axis.legend(fontsize=LEGEND_SIZE - 1)
+
+    fig.suptitle(
+        f"Track: {track} -- hardening vs. SNR sweep, Scenario B (k=|GT|) (mean +/- std across seeds)",
+        fontsize=LABEL_SIZE,
+        fontweight="bold",
+    )
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main() -> None:
     args = _parse_args()
-    tracks = list(TRACKS) if args.track == "all" else [args.track]
+    tracks = list(TRACKS) if "all" in args.track else args.track
 
     output_dir = timestamped_run_dir(Path(args.output_root))
-    constraints = HardeningConstraints(
-        max_auc_all=args.low_auc_threshold,
-        min_auc_gt=args.min_gt_auc,
-        min_dataset_size=args.min_dataset_size,
-        min_minority_ratio=args.min_minority_ratio,
-    )
 
     madelon_config = _resolve_madelon_config(args) if "madelon" in tracks else None
 
     all_rows: list[dict[str, Any]] = []
     all_optimizer_rows: list[dict[str, Any]] = []
     for track in tracks:
-        for seed in args.seeds:
-            print(f"\n=== Track={track} seed={seed} ===")
-            set_global_seed(seed)
-            rows, optimizer_rows = _run_seed(track, seed, args, madelon_config, constraints)
-            all_rows.extend(rows)
-            all_optimizer_rows.extend(optimizer_rows)
+        sweep_values = args.spiked_snr_values if (track == "spiked" and args.spiked_snr_values) else ["single-config"]
+        for sweep_value in sweep_values:
+            for seed in args.seeds:
+                label = f"snr={sweep_value}" if sweep_value != "single-config" else "single-config"
+                print(f"\n=== Track={track} {label} seed={seed} ===")
+                set_global_seed(seed)
+                rows, optimizer_rows = _run_seed(track, seed, args, madelon_config, sweep_value)
+                all_rows.extend(rows)
+                all_optimizer_rows.extend(optimizer_rows)
 
     results_df = pd.DataFrame(all_rows)
-    results_df["feasible"] = results_df.apply(lambda row: row_is_feasible(row.to_dict(), constraints), axis=1)
+
+    def _row_feasible(row: pd.Series) -> bool:
+        row_constraints = HardeningConstraints(
+            max_auc_all=row["low_auc_threshold_resolved"],
+            min_auc_gt=args.min_gt_auc,
+            min_dataset_size=args.min_dataset_size,
+            min_minority_ratio=args.min_minority_ratio,
+        )
+        return row_is_feasible(row.to_dict(), row_constraints)
+
+    results_df["feasible"] = results_df.apply(_row_feasible, axis=1)
 
     results_csv = output_dir / "hardening_seed_results.csv"
     summary_csv = output_dir / "hardening_summary_mu_sigma.csv"
@@ -371,7 +474,11 @@ def main() -> None:
     pd.DataFrame(all_optimizer_rows).to_csv(optimizer_csv, index=False)
 
     for track in tracks:
-        _plot_track_comparison(summary_df, track, output_dir / "plots" / f"{track}_fs_scenario_comparison.png")
+        is_swept = track == "spiked" and bool(args.spiked_snr_values) and len(args.spiked_snr_values) > 1
+        if is_swept:
+            _plot_snr_sweep(summary_df, track, output_dir / "plots" / f"{track}_snr_sweep.png")
+        else:
+            _plot_track_comparison(summary_df, track, output_dir / "plots" / f"{track}_fs_scenario_comparison.png")
 
     with summary_json.open("w", encoding="utf-8") as handle:
         json.dump(
@@ -380,7 +487,14 @@ def main() -> None:
                 "seeds": args.seeds,
                 "config": vars(args),
                 "madelon_config": madelon_config,
-                "constraints": asdict(constraints),
+                "constraints": {
+                    "low_auc_threshold": args.low_auc_threshold,
+                    "min_auc_gt": args.min_gt_auc,
+                    "min_dataset_size": args.min_dataset_size,
+                    "min_minority_ratio": args.min_minority_ratio,
+                    "note": "low_auc_threshold is None when resolved adaptively per dataset; "
+                    "see each row's low_auc_threshold_resolved in results.",
+                },
                 "results": results_df.to_dict(orient="records"),
                 "summary": summary_df.to_dict(orient="records"),
             },

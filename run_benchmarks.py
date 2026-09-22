@@ -55,7 +55,18 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--track", choices=(*TRACKS, "all"), default="all")
     parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
     parser.add_argument("--n-samples", type=int, default=200)
-    parser.add_argument("--n-active-features", type=int, default=5)
+    parser.add_argument(
+        "--n-active-features",
+        type=int,
+        default=5,
+        help="|GT| for the snr track (and the xor track's fallback if --xor-n-active-features is omitted).",
+    )
+    parser.add_argument(
+        "--xor-n-active-features",
+        type=int,
+        default=None,
+        help="|GT| (parity order) for the xor track specifically. Defaults to --n-active-features if omitted.",
+    )
     parser.add_argument("--fs-k-budget", type=int, default=50, help="Scenario A (budget-constrained) FS size k.")
 
     parser.add_argument("--snr-p-features", type=int, default=5000)
@@ -76,8 +87,8 @@ def _exact_balanced_split(
     X: np.ndarray,
     y: np.ndarray,
     seed: int,
-    n_train_per_class: int = 50,
-    n_test_per_class: int = 50,
+    n_train_per_class: int,
+    n_test_per_class: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Split into exactly n_train_per_class/n_test_per_class samples per class.
 
@@ -111,19 +122,25 @@ def _exact_balanced_split(
     return X[train_idx], X[test_idx], y[train_idx], y[test_idx]
 
 
-def _split_100_100(X: np.ndarray, y: np.ndarray, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """N_train=100/N_test=100 split, exactly 50/50-per-class when the label supports it.
+def _split_half_half(
+    X: np.ndarray, y: np.ndarray, seed: int, n_samples: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """N_train=N/2/N_test=N/2 split, exactly 50/50-per-class when the label supports it.
 
-    The linear-SNR track's label is exactly balanced 100/100 by construction (median
-    threshold), so the exact-per-class split always succeeds there. The XOR track's
-    label is only balanced in expectation (parity of 5 iid fair bits), so a given draw
-    can land a few samples short of exactly 100/100 -- fall back to a stratified
-    (not necessarily exact) 100/100 split in that case.
+    The linear-SNR track's label is exactly balanced by construction (median threshold),
+    so the exact-per-class split always succeeds there. The XOR track's label is only
+    balanced in expectation (parity of k iid fair bits), so a given draw can land a few
+    samples short of an exact split -- fall back to a stratified (not necessarily exact)
+    split in that case.
     """
+    n_train = n_samples // 2
+    n_test = n_samples - n_train
+    n_train_per_class = n_train // 2
+    n_test_per_class = n_test // 2
     try:
-        return _exact_balanced_split(X, y, seed)
+        return _exact_balanced_split(X, y, seed, n_train_per_class, n_test_per_class)
     except ValueError:
-        return train_test_split(X, y, train_size=100, random_state=seed, stratify=y)
+        return train_test_split(X, y, train_size=n_train, random_state=seed, stratify=y)
 
 
 def _load_track_dataset(
@@ -141,10 +158,11 @@ def _load_track_dataset(
             random_state=seed,
         )
     if track == "xor":
+        xor_n_active = args.xor_n_active_features if args.xor_n_active_features is not None else args.n_active_features
         return generate_xor_parity_dataset(
             n_samples=args.n_samples,
             p_features=int(sweep_value),
-            n_active_features=args.n_active_features,
+            n_active_features=xor_n_active,
             random_state=seed,
         )
     raise ValueError(f"Unknown track: {track}")
@@ -157,12 +175,12 @@ def _run_combo(
     args: argparse.Namespace,
 ) -> list[dict[str, Any]]:
     X, y, gt_indices = _load_track_dataset(track, sweep_value, seed, args)
-    X_train, X_test, y_train, y_test = _split_100_100(X, y, seed)
+    X_train, X_test, y_train, y_test = _split_half_half(X, y, seed, args.n_samples)
 
     auc_all = fit_etree_auc(X_train, y_train, X_test, y_test, seed)
     auc_gt = fit_etree_auc(X_train[:, gt_indices], y_train, X_test[:, gt_indices], y_test, seed)
 
-    scenarios = [("k50", args.fs_k_budget), ("k_gt", args.n_active_features)]
+    scenarios = [("k50", args.fs_k_budget), ("k_gt", int(gt_indices.size))]
     rows: list[dict[str, Any]] = []
     for scenario_label, k in scenarios:
         for fs_row in evaluate_all_fs_candidates(X_train, y_train, X_test, y_test, seed, k, gt_indices):
@@ -181,7 +199,7 @@ def _run_combo(
 
 
 def _summarize(results_df: pd.DataFrame) -> pd.DataFrame:
-    metric_cols = ["auc_all", "auc_gt", "fs_k", "auc_fs", "precision_fs", "recall_fs", "f1_fs"]
+    metric_cols = ["auc_all", "auc_gt", "fs_k", "auc_after_fs", "precision_fs", "recall_fs", "f1_fs"]
     grouped = results_df.groupby(["track", "sweep_value", "fs_scenario", "fs_selector"])
     summary = grouped[metric_cols].agg(["mean", "std"])
     summary.columns = [f"{col}_{stat}" for col, stat in summary.columns]
@@ -197,7 +215,7 @@ def _plot_track(summary: pd.DataFrame, track: str, output_path: Path) -> None:
 
     scenarios = sorted(track_summary["fs_scenario"].unique(), reverse=True)  # k50 before k_gt
     metrics = [
-        ("auc_fs", "AUC after FS"),
+        ("auc_after_fs", "AUC after FS"),
         ("precision_fs", "Precision FS"),
         ("recall_fs", "Recall FS"),
         ("f1_fs", "F1 FS"),
@@ -235,7 +253,7 @@ def _plot_track(summary: pd.DataFrame, track: str, output_path: Path) -> None:
                     markersize=8,
                     capsize=4,
                 )
-            if metric_key == "auc_fs":
+            if metric_key == "auc_after_fs":
                 axis.plot(
                     baseline["sweep_value"],
                     baseline["auc_all_mean"],

@@ -70,7 +70,15 @@ def _build_sparse_orthogonal_rho(
 
 
 def _compute_sigma_for_snr(signal: np.ndarray, noise: np.ndarray, snr: float) -> float:
-    """Set sigma so ||signal||_F^2 / ||sigma * noise||_F^2 = snr."""
+    """Set sigma so ||signal||_F^2 / ||sigma * noise||_F^2 = snr.
+
+    Callers must pass `signal`/`noise` sliced to the active (ground-truth) support columns,
+    not the full P-wide matrix. The active columns carry all of the signal power while the
+    other P - |active| columns are pure noise-only zero-signal columns; folding those into
+    a global Frobenius norm dilutes sigma by a factor of roughly sqrt(P / |active|), which
+    keeps the *local* SNR on the columns that actually drive y far above the requested value
+    (e.g. 5000/5 = 1000x dilution at P=5000, |active|=5).
+    """
     signal_power = float(np.sum(signal ** 2))
     noise_power = float(np.sum(noise ** 2))
     if signal_power <= 0.0:
@@ -119,8 +127,13 @@ def generate_spiked_covariance_dataset(
     z_matrix = rng.normal(loc=0.0, scale=1.0, size=(n_samples, p_features))
 
     # 4) Construct X with dynamic sigma from requested SNR.
+    # sigma is calibrated on the active (ground-truth) columns only, not the full P-wide
+    # matrix -- see _compute_sigma_for_snr's docstring for why a global Frobenius-norm
+    # calibration silently dilutes the requested SNR on the columns that actually matter.
     signal = v_matrix @ rho
-    sigma = _compute_sigma_for_snr(signal=signal, noise=z_matrix, snr=snr)
+    sigma = _compute_sigma_for_snr(
+        signal=signal[:, gt_indices], noise=z_matrix[:, gt_indices], snr=snr
+    )
     x_matrix = signal + sigma * z_matrix
 
     # 5) Target y strictly from latent factors V.
@@ -200,7 +213,9 @@ def main() -> None:
     v_matrix = rng.normal(loc=0.0, scale=1.0, size=(args.n_samples, args.n_spikes))
     z_matrix = rng.normal(loc=0.0, scale=1.0, size=(args.n_samples, args.p_features))
     signal = v_matrix @ rho
-    sigma = _compute_sigma_for_snr(signal=signal, noise=z_matrix, snr=args.snr)
+    sigma = _compute_sigma_for_snr(
+        signal=signal[:, gt_indices], noise=z_matrix[:, gt_indices], snr=args.snr
+    )
 
     if args.output:
         out_path = Path(args.output).expanduser().resolve()
