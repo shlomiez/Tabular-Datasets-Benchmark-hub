@@ -43,12 +43,15 @@ def generate_linear_snr_dataset(
     snr: float,
     *,
     random_state: int = 42,
+    signed_beta: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Generate a sparse-linear, SNR-controlled dataset for feature selection.
 
     Steps:
         1. X_ij ~ N(0, 1) iid.
         2. beta*_j = 1.0 for j in the first n_active_features (randomly chosen) GT indices, else 0.
+           With signed_beta=True, beta*_j is instead drawn uniformly from {-1, +1} (STG paper,
+           Yamada et al. 2020), breaking the all-positive symmetry.
         3. y* = X @ beta* + w, w ~ N(0, sigma^2), sigma = std(X @ beta*) / snr.
         4. y = 1{y* >= median(y*)} -- exactly balanced since n_samples is even and y* is continuous.
 
@@ -58,6 +61,7 @@ def generate_linear_snr_dataset(
         n_active_features: Number of active ground-truth features (beta*_j = 1.0).
         snr: Desired linear-scale signal-to-noise ratio, std(signal) / std(noise).
         random_state: Seed for reproducibility.
+        signed_beta: Draw active coefficients from {-1, +1} instead of all +1.
 
     Returns:
         X: Feature matrix of shape (n_samples, p_features), dtype float64.
@@ -71,7 +75,9 @@ def generate_linear_snr_dataset(
 
     gt_indices = np.sort(rng.choice(p_features, size=n_active_features, replace=False))
     beta = np.zeros(p_features, dtype=np.float64)
-    beta[gt_indices] = 1.0
+    # The sign draw happens after X and gt_indices so signed_beta=False reproduces the
+    # historical (all +1) datasets exactly; the noise draw below shifts only when signed.
+    beta[gt_indices] = rng.choice([-1.0, 1.0], size=n_active_features) if signed_beta else 1.0
 
     signal = x_matrix @ beta
     signal_std = float(np.std(signal))
@@ -100,6 +106,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--snr", type=float, default=1.0, help="Linear-scale SNR, must be > 0")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--signed-beta",
+        action="store_true",
+        help="Draw active coefficients uniformly from {-1, +1} (STG-style) instead of all +1.",
+    )
+    parser.add_argument(
         "--output",
         type=str,
         default=None,
@@ -120,6 +131,7 @@ def main() -> None:
         n_active_features=args.n_active_features,
         snr=args.snr,
         random_state=args.seed,
+        signed_beta=args.signed_beta,
     )
 
     if args.output:

@@ -164,8 +164,18 @@ def generate_madelon_like_dataset(
     )
 
 
-def _default_output_name(n_samples: int, n_features: int, n_informative: int) -> str:
-    return f"madelon_like_dataset({n_samples},{n_features},{n_informative}).npz"
+def _default_output_name(
+    n_samples: int,
+    n_features: int,
+    n_informative: int,
+    class_sep: float,
+    n_clusters_per_class: int,
+    seed: int,
+) -> str:
+    return (
+        f"madelon_like_dataset({n_samples},{n_features},{n_informative},"
+        f"class_sep={class_sep:g},clusters={n_clusters_per_class},seed={seed}).npz"
+    )
 
 
 def _parse_args() -> argparse.Namespace:
@@ -198,7 +208,8 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Output .npz path. If omitted, uses "
-            "data/madelon_like_dataset(n_samples,n_features,n_informative).npz"
+            "data/madelon_like_dataset(n_samples,n_features,n_informative,"
+            "class_sep=...,clusters=...,seed=...).npz"
         ),
     )
     return parser.parse_args()
@@ -223,7 +234,10 @@ def main() -> None:
     if args.output:
         out_path = Path(args.output).expanduser().resolve()
     else:
-        out_name = _default_output_name(args.n_samples, args.n_features, args.n_informative)
+        out_name = _default_output_name(
+            args.n_samples, args.n_features, args.n_informative,
+            args.class_sep, args.n_clusters_per_class, args.seed,
+        )
         out_path = (Path("data") / out_name).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 

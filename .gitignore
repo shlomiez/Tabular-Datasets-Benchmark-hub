@@ -4,3 +4,7 @@ src/__pycache__/
 *.err
 *.csv
 *.out
+__pycache__/
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+/papers/

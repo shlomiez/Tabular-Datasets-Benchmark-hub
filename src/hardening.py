@@ -4,9 +4,9 @@ Generalized from run_snr_impact_experiment.py so that multiple synthetic tracks
 (spiked covariance, XOR parity, redundancy-free Madelon) can reuse the same
 sample-selection hardening protocol instead of re-implementing it per track.
 run_snr_impact_experiment.py keeps its own private copy of this logic and is
-intentionally left untouched; run_madelon_hardening_experiment.py has been migrated
-onto this shared module (evaluate_method_rows_per_selector + seed-averaged-winner
-selection, matching run_report_3_2_3_snr_local_fix.py's protocol).
+intentionally left untouched; run_hardening_benchmark.py's madelon track (and every
+other track) uses this shared module's evaluate_method_rows_per_selector +
+seed-averaged-winner selection, matching run_report_3_2_3_snr_local_fix.py's protocol.
 """
 
 from __future__ import annotations

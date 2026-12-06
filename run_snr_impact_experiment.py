@@ -613,7 +613,7 @@ def main() -> None:
             }
         )
 
-        X_peeled, y_peeled, peeling_status = peeling_procedure(
+        peel = peeling_procedure(
             X_train=X_pool,
             y_train=y_pool,
             X_test=X_test,
@@ -622,6 +622,7 @@ def main() -> None:
             low_auc_threshold=args.low_auc_threshold,
             random_state=args.seed,
         )
+        X_peeled, y_peeled, peeling_status = peel["X_star"], peel["y_star"], peel["final_status"]
         all_rows.append(
             {
                 **(peeling_row := _evaluate_method_row(

@@ -2,14 +2,15 @@
 """Multi-seed, multi-track dataset-hardening benchmark (Report 3).
 
 Runs the shared Baseline / Random Peeling / Simulated Annealing / Genetic Algorithm
-sample-selection hardening protocol (src/hardening.py, src/peeling.py) across three
+sample-selection hardening protocol (src/hardening.py, src/peeling.py) across four
 non-redundant synthetic tracks:
 
   spiked  -- sparse spiked-covariance data with 5 latent spikes == 5 active features
              (generate_spiked_covariance.py)
   xor     -- 5-way parity XOR (generate_xor_parity_dataset.py)
   madelon -- redundancy-free Madelon-like data (n_redundant=0, n_repeated=0), using the
-             configuration discovered by run_madelon_redundancy_free_optuna.py
+             configuration discovered by run_madelon_optuna_search.py (either mode)
+  linear  -- plain sparse linear-Gaussian, SNR-controlled (generate_linear_snr_dataset.py)
 
 For every method, feature selection is scored under two budgets: Scenario A
 (k=50, budget-constrained) and Scenario B (k=|GT|, exact signal matching), each
@@ -29,6 +30,7 @@ import numpy as np
 import pandas as pd
 from dataclasses import asdict
 
+from generate_linear_snr_dataset import generate_linear_snr_dataset
 from generate_madelon_like_dataset import generate_madelon_like_dataset
 from generate_spiked_covariance import generate_spiked_covariance_dataset
 from generate_xor_parity_dataset import generate_xor_parity_dataset
@@ -41,7 +43,7 @@ from src.hardening import (
     HardeningConstraints,
     adaptive_max_auc_all,
     build_subset_evaluator,
-    evaluate_method_rows,
+    evaluate_method_rows_per_selector,
     json_default,
     optimize_genetic_algorithm,
     optimize_simulated_annealing,
@@ -52,11 +54,11 @@ from src.hardening import (
 from src.peeling import peeling_procedure
 from src.utils import set_global_seed
 
-TRACKS = ("spiked", "xor", "madelon")
+TRACKS = ("spiked", "xor", "madelon", "linear")
 MADELON_N_CLASSES = 2
 MADELON_N_CLUSTERS_PER_CLASS = 2
 MADELON_FLIP_Y = 0.01
-MADELON_CLASS_SEP = 1.0  # make_classification's own default; not Optuna-searched (see run_madelon_redundancy_free_optuna.py).
+MADELON_CLASS_SEP = 1.0  # make_classification's own default; not searched in --mode redundancy-free (see run_madelon_optuna_search.py).
 
 
 def _parse_args() -> argparse.Namespace:
@@ -111,12 +113,17 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--xor-p-features", type=int, default=5000)
     parser.add_argument("--xor-n-active-features", type=int, default=5)
 
+    parser.add_argument("--linear-n-samples", type=int, default=200)
+    parser.add_argument("--linear-p-features", type=int, default=5000)
+    parser.add_argument("--linear-n-active-features", type=int, default=5)
+    parser.add_argument("--linear-snr", type=float, default=3.0)
+
     parser.add_argument(
         "--madelon-config",
         type=str,
         default=None,
         help=(
-            "Path to a best_config.json from run_madelon_redundancy_free_optuna.py. "
+            "Path to a best_config.json from run_madelon_optuna_search.py (either mode). "
             "If omitted, auto-discovers the latest output/madelon_redundancy_free_optuna/*/best_config.json."
         ),
     )
@@ -132,7 +139,7 @@ def _resolve_madelon_config(args: argparse.Namespace) -> dict[str, Any]:
         if not candidates:
             raise FileNotFoundError(
                 "No best_config.json found under output/madelon_redundancy_free_optuna/. "
-                "Run run_madelon_redundancy_free_optuna.py first, or pass --madelon-config explicitly."
+                "Run run_madelon_optuna_search.py --mode redundancy-free first, or pass --madelon-config explicitly."
             )
         config_path = candidates[-1]
     with config_path.open("r", encoding="utf-8") as handle:
@@ -189,7 +196,23 @@ def _load_track_dataset(
         )
         return X, y, informative_indices, gt_indices
 
+    if track == "linear":
+        X, y, gt_indices = generate_linear_snr_dataset(
+            n_samples=args.linear_n_samples,
+            p_features=args.linear_p_features,
+            n_active_features=args.linear_n_active_features,
+            snr=snr_override if snr_override is not None else args.linear_snr,
+            random_state=seed,
+        )
+        return X, y, gt_indices, gt_indices
+
     raise ValueError(f"Unknown track: {track}")
+
+
+def _tag_row(row: dict[str, Any], constraints: HardeningConstraints) -> dict[str, Any]:
+    row["redundancy_gap"] = row["auc_gt_all"] - row["auc_gt_info"]
+    row["feasible"] = row_is_feasible(row, constraints)
+    return row
 
 
 def _run_seed(
@@ -210,7 +233,7 @@ def _run_seed(
     optimizer_rows: list[dict[str, Any]] = []
     base_extra = {"track": track, "seed": seed, "sweep_value": sweep_value}
 
-    baseline_rows = evaluate_method_rows(
+    baseline_rows = evaluate_method_rows_per_selector(
         "Baseline",
         X_pool,
         y_pool,
@@ -236,7 +259,7 @@ def _run_seed(
     )
     for row in baseline_rows:
         row["low_auc_threshold_resolved"] = low_auc_threshold
-    rows.extend(baseline_rows)
+        rows.append(_tag_row(row, constraints))
 
     peel = peeling_procedure(
         X_train=X_pool,
@@ -248,7 +271,7 @@ def _run_seed(
         random_state=seed,
     )
     X_peeled, y_peeled, peeling_status = peel["X_star"], peel["y_star"], peel["final_status"]
-    for row in evaluate_method_rows(
+    for row in evaluate_method_rows_per_selector(
         "Random Peeling",
         X_peeled,
         y_peeled,
@@ -261,7 +284,7 @@ def _run_seed(
         {**base_extra, "peeling_status": peeling_status},
     ):
         row["low_auc_threshold_resolved"] = low_auc_threshold
-        rows.append(row)
+        rows.append(_tag_row(row, constraints))
 
     evaluator = build_subset_evaluator(X_pool, y_pool, X_test, y_test, active_indices, seed, constraints)
     sa_result = optimize_simulated_annealing(
@@ -285,7 +308,7 @@ def _run_seed(
     for result in (sa_result, ga_result):
         selected = np.flatnonzero(np.asarray(result.best_w, dtype=np.uint8))
         X_sub, y_sub = X_pool[selected], y_pool[selected]
-        for row in evaluate_method_rows(
+        for row in evaluate_method_rows_per_selector(
             result.method,
             X_sub,
             y_sub,
@@ -304,7 +327,7 @@ def _run_seed(
             },
         ):
             row["low_auc_threshold_resolved"] = low_auc_threshold
-            rows.append(row)
+            rows.append(_tag_row(row, constraints))
         optimizer_rows.append(
             {
                 "track": track,
@@ -320,22 +343,31 @@ def _run_seed(
 
 
 def _summarize(results_df: pd.DataFrame) -> pd.DataFrame:
-    metric_cols = [
-        "dataset_size_n",
-        "auc_all",
-        "fs_k",
-        "auc_after_fs",
-        "precision_fs",
-        "recall_fs",
-        "f1_fs",
-        "auc_gt_all",
-        "auc_gt_info",
-    ]
-    grouped = results_df.groupby(["track", "sweep_value", "method", "fs_scenario"])
-    summary = grouped[metric_cols].agg(["mean", "std"])
-    summary.columns = [f"{col}_{stat}" for col, stat in summary.columns]
-    summary["n_seeds"] = grouped.size()
-    summary = summary.reset_index()
+    """Pick the FS selector whose auc_after_fs is best *on average across seeds* per
+    (track, sweep_value, method, fs_scenario), mirroring run_report_3_2_3_snr_local_fix.py's
+    seed-averaged-winner protocol so every track reports FS results the same way, rather than
+    the noisier per-seed best-of-three.
+    """
+    group_keys = ["track", "sweep_value", "method", "fs_scenario"]
+    shared_cols = ["dataset_size_n", "auc_all", "auc_gt_info", "auc_gt_all", "redundancy_gap"]
+    fs_cols = ["fs_k", "auc_after_fs", "precision_fs", "recall_fs", "f1_fs"]
+
+    shared_summary = results_df.groupby(group_keys)[shared_cols].agg(["mean", "std"])
+    shared_summary.columns = [f"{col}_{stat}" for col, stat in shared_summary.columns]
+    shared_summary = shared_summary.reset_index()
+
+    selector_keys = [*group_keys, "fs_selector"]
+    per_selector = results_df.groupby(selector_keys)[fs_cols].agg(["mean", "std"])
+    per_selector.columns = [f"{col}_{stat}" for col, stat in per_selector.columns]
+    per_selector["n_seeds"] = results_df.groupby(selector_keys).size()
+    per_selector = per_selector.reset_index()
+
+    winners = per_selector.loc[per_selector.groupby(group_keys)["auc_after_fs_mean"].idxmax()]
+
+    summary = winners.merge(shared_summary, on=group_keys, how="left")
+    method_order = {name: idx for idx, name in enumerate(METHOD_STYLES)}
+    summary["_order"] = summary["method"].map(method_order).fillna(len(method_order))
+    summary = summary.sort_values(["track", "sweep_value", "_order", "fs_scenario"]).drop(columns="_order").reset_index(drop=True)
     return summary
 
 
@@ -451,17 +483,6 @@ def main() -> None:
                 all_optimizer_rows.extend(optimizer_rows)
 
     results_df = pd.DataFrame(all_rows)
-
-    def _row_feasible(row: pd.Series) -> bool:
-        row_constraints = HardeningConstraints(
-            max_auc_all=row["low_auc_threshold_resolved"],
-            min_auc_gt=args.min_gt_auc,
-            min_dataset_size=args.min_dataset_size,
-            min_minority_ratio=args.min_minority_ratio,
-        )
-        return row_is_feasible(row.to_dict(), row_constraints)
-
-    results_df["feasible"] = results_df.apply(_row_feasible, axis=1)
 
     results_csv = output_dir / "hardening_seed_results.csv"
     summary_csv = output_dir / "hardening_summary_mu_sigma.csv"

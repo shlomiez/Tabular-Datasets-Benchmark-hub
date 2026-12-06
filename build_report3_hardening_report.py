@@ -93,7 +93,7 @@ def _scenario_table(track_df: pd.DataFrame, scenario: str) -> pd.DataFrame:
             {
                 "Method": method,
                 "k": int(row["fs_k_mean"]),
-                "AUC_FS": _fmt_mu_sigma(row["auc_fs_mean"], row["auc_fs_std"]),
+                "AUC_AFTER_FS": _fmt_mu_sigma(row["auc_after_fs_mean"], row["auc_after_fs_std"]),
                 "Precision_FS": _fmt_mu_sigma(row["precision_fs_mean"], row["precision_fs_std"]),
                 "Recall_FS": _fmt_mu_sigma(row["recall_fs_mean"], row["recall_fs_std"]),
                 "F1_FS": _fmt_mu_sigma(row["f1_fs_mean"], row["f1_fs_std"]),

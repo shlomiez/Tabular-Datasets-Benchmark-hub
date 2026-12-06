@@ -14,30 +14,30 @@ There are two independent layers of instructions already in the repo that Claude
 
 ## Common Commands
 
+When running python commands, never use `source .venv/bin/activate`. Instead, call `./.venv/bin/python` directly.
+
 ```bash
-source .venv/bin/activate          # Python 3.9 venv; always activate before running scripts
-python main.py                     # Run the full benchmark pipeline (reads config.yml)
-python main.py --config other.yml --resume-output-dir output/<timestamp>   # Resume from checkpoints into a NEW output dir
-python plot_results.py --concrete  # Aggregate *_concrete_metrics.csv across an output dir and plot
+./.venv/bin/python main.py                     # Run the full benchmark pipeline (reads config.yml)
+./.venv/bin/python main.py --config other.yml --resume-output-dir output/<timestamp>   # Resume from checkpoints into a NEW output dir
+./.venv/bin/python plot_results.py --concrete  # Aggregate *_concrete_metrics.csv across an output dir and plot
 ```
 
 Synthetic dataset generation (each has `--help` for full CLI):
 
 ```bash
-python generate_madelon_dataset.py            # sklearn make_classification-based Madelon clone -> data/*.npz
-python generate_madelon_like_dataset.py       # newer Madelon-like generator with validation/CLI
-python generate_spiked_covariance.py --snr 1.0   # sparse spiked-covariance synthetic data -> data/*.npz
+./.venv/bin/python generate_madelon_like_dataset.py       # sklearn make_classification-based Madelon-like generator -> data/*.npz
+./.venv/bin/python generate_spiked_covariance.py --snr 1.0   # sparse spiked-covariance synthetic data -> data/*.npz
 ```
 
 Hardening / difficulty-tuning experiments (each has `--help`; these are research scripts, not part of the core pipeline):
 
 ```bash
-python run_snr_impact_experiment.py           # SNR sweep + peeling + SA/GA subset optimization on spiked-covariance data
-python run_madelon_hardening_experiment.py    # Hardening experiment on Madelon-like data using peeling + SA/GA
-python run_madelon_easiness_experiment.py     # Compares original vs. adaptively-easier Madelon-like variants
-python run_madelon_easiness_optuna.py         # Optuna search for a moderately-easy Madelon-like dataset
-python optimization_peeling_experiment.py     # SA/GA subset optimization over a spiked-covariance dataset
-python build_snr_madelon_report.py            # Builds a .docx/.md advisor report from experiment output dirs
+./.venv/bin/python run_snr_impact_experiment.py           # SNR sweep + peeling + SA/GA subset optimization on spiked-covariance data
+./.venv/bin/python run_hardening_benchmark.py --track spiked xor madelon linear   # Multi-seed, multi-track hardening benchmark (spiked/xor/madelon/linear); madelon regenerates the dataset fresh per seed
+./.venv/bin/python run_madelon_optuna_search.py --mode redundancy-free    # Optuna search for an easy, redundancy-free Madelon config (feeds run_hardening_benchmark.py --madelon-config)
+./.venv/bin/python run_madelon_optuna_search.py --mode nonlinear          # Optuna search for an easy, non-linear (hypercube) Madelon config, fixed |GT|=5
+./.venv/bin/python optimization_peeling_experiment.py     # SA/GA subset optimization over a spiked-covariance dataset
+./.venv/bin/python build_snr_madelon_report.py            # Builds a .docx/.md advisor report from experiment output dirs
 ```
 
 There is no test suite, linter, or type-checker configured in this repo (no `pytest.ini`/`conftest.py`, no `ruff`/`mypy` config). `test.py` at the repo root is a scratch/experiment script, not an automated test — do not treat it as a test target.
@@ -56,7 +56,7 @@ There is no test suite, linter, or type-checker configured in this repo (no `pyt
 
 **Config-driven selector/model matrix.** `config.yml` controls which datasets (`dataset_names`), feature selectors (`feature_selectors`: `stg`, `lspin`, `concrete_autoencoder`, plus baseline variants), feature-selection strategy (`feature_selection_method`: `features_ratio` sweeps `feature_ratios`, `lamda_tuning` sweeps paired STG/LSPIN lambda values from `lambda_ranges_by_dataset`), and downstream model (`prediction_model_type`: `etree` or `tabiclv2`) are run. `stg`/`lspin` go through the cross-validated path (`run_dataset_experiment`); everything else goes through the single-split path. Concrete Autoencoder is only valid when `prediction_model_type: tabiclv2` — the pipeline raises otherwise.
 
-**Standalone hardening/generation scripts are a separate track from the pipeline.** The root-level `generate_*`, `run_*_experiment*`, `optimization_peeling_experiment.py`, and `build_snr_madelon_report.py` scripts operate on synthetic data generation and difficulty calibration; they import shared pieces from `src/` (e.g. `src.peeling`, `src.utils`) and from each other (e.g. `run_madelon_hardening_experiment.py` imports from `run_snr_impact_experiment.py`), but are not invoked by `main.py`/`src/pipeline.py`. Treat them as independent CLI tools with their own `--output-root` conventions, not as part of the core benchmark pipeline's contract.
+**Standalone hardening/generation scripts are a separate track from the pipeline.** The root-level `generate_*`, `run_*_experiment*`, `run_hardening_benchmark.py`, `run_madelon_optuna_search.py`, `optimization_peeling_experiment.py`, and `build_snr_madelon_report.py` scripts operate on synthetic data generation and difficulty calibration; they import shared pieces from `src/` (e.g. `src.hardening`, `src.peeling`, `src.utils`) and from each other (e.g. `run_hardening_benchmark.py --track madelon` auto-discovers `run_madelon_optuna_search.py`'s `best_config.json` output), but are not invoked by `main.py`/`src/pipeline.py`. Treat them as independent CLI tools with their own `--output-root` conventions, not as part of the core benchmark pipeline's contract.
 
 ## Output Conventions
 
@@ -65,3 +65,9 @@ There is no test suite, linter, or type-checker configured in this repo (no `pyt
 - Concrete Autoencoder runs additionally write per-dataset `<dataset>_concrete_metrics.csv`; `plot_results.py --concrete` aggregates these into `concrete_metrics_summary.csv` and `plots_concrete_summary/`.
 - `tabicl_cache/` is a disk-offload cache for TabICLv2 runs — treat as disposable, not a source of truth.
 - Do not edit files under `output/`, `reports/`, or dataset files under `data/` unless the task explicitly requires it (per `AGENTS.md`).
+
+
+
+# Shell Execution Rules
+- Never use Bash variables (e.g., `$var`, `$!`, `$DIR`), subshells, or environment expansion in single-line tool commands, as they trigger `simple_expansion` permission prompts.
+- Prefer single, simple commands without expansion.

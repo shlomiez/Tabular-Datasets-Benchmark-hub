@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Build the Report 3.1 advisor document from the linear-SNR / XOR-dimensionality FS benchmark.
+"""Build the Report 3.1.1 advisor document from the linear-SNR / XOR-dimensionality FS benchmark.
 
 Reuses the docx-building helpers already written for build_snr_madelon_report.py
 (_style_document/_add_heading/_add_paragraph/_add_table/_add_picture/_format_value/
 _markdown_table/_resolve_run_dir) -- no blank-table template exists in this environment
 (the two existing reports/generating_hard_dataset_report_*.docx files are already-populated
 narrative theses, not templates). Produces a fresh, fully-populated
-reports/feature-selection-report-3.1-final.docx and matching .md summarizing mean +/- std
+reports/feature-selection-report-3.1.1-final.docx and matching .md summarizing mean +/- std
 results per track, per FS selector (ANOVA/ExtraTrees/LinearSVC), under both FS-budget
-scenarios (k=50 budget-constrained vs. k=|GT|=5 exact signal matching).
+scenarios (k=50 budget-constrained vs. k=|GT| exact signal matching).
+
+Report 3.1.1 supersedes 3.1 with two refinements driven by the 3.1 findings: (1) the primary
+scientific conclusions now center on Scenario B (k=|GT|), since forcing k=50 on a 5-feature
+ground truth buries the FS-recovery signal under 45 noise features and overfits ExtraTrees in
+the N_train=100 regime; and (2) Track 2 was downgraded from a 5-way to a 3-way parity XOR --
+the 5-way version gave every selector zero marginal signal below the full 5-variable interaction,
+so all three selectors collapsed instantly to 0 recall/F1 at P>=80 with no gradual breakdown.
+The 3-way version instead shows a staggered breakdown across selectors, so it captures the
+sweep's actual point of failure per algorithm instead of a wall.
 """
 
 from __future__ import annotations
@@ -34,17 +43,17 @@ from src.utils import ensure_dir
 TRACK_ORDER = ["snr", "xor"]
 TRACK_TITLES = {
     "snr": "Track 1: Linear Model SNR Sweep",
-    "xor": "Track 2: Binary XOR Dimensionality Sweep",
+    "xor": "Track 2: 3-Way Parity XOR Dimensionality Sweep",
 }
 SWEEP_LABEL = {"snr": "SNR", "xor": "P (features)"}
 FS_SELECTOR_ORDER = ["ANOVA", "ExtraTrees", "LinearSVC"]
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build the Report 3.1 linear-SNR / XOR-dimensionality FS benchmark document.")
+    parser = argparse.ArgumentParser(description="Build the Report 3.1.1 linear-SNR / XOR-dimensionality FS benchmark document.")
     parser.add_argument("--benchmark-output-root", default="output/report_3_1_benchmark")
-    parser.add_argument("--docx-output", default="reports/feature-selection-report-3.1-final.docx")
-    parser.add_argument("--markdown-output", default="reports/feature-selection-report-3.1-final.md")
+    parser.add_argument("--docx-output", default="reports/feature-selection-report-3.1.1-final.docx")
+    parser.add_argument("--markdown-output", default="reports/feature-selection-report-3.1.1-final.md")
     return parser.parse_args()
 
 
@@ -82,7 +91,7 @@ def _scenario_table(track_df: pd.DataFrame, track: str, scenario: str) -> pd.Dat
                     "k": int(row["fs_k_mean"]),
                     "AUC_all": _fmt_mu_sigma(row["auc_all_mean"], row["auc_all_std"]),
                     "AUC_gt": _fmt_mu_sigma(row["auc_gt_mean"], row["auc_gt_std"]),
-                    "AUC_after_FS": _fmt_mu_sigma(row["auc_fs_mean"], row["auc_fs_std"]),
+                    "AUC_after_FS": _fmt_mu_sigma(row["auc_after_fs_mean"], row["auc_after_fs_std"]),
                     "Precision_FS": _fmt_mu_sigma(row["precision_fs_mean"], row["precision_fs_std"]),
                     "Recall_FS": _fmt_mu_sigma(row["recall_fs_mean"], row["recall_fs_std"]),
                     "F1_FS": _fmt_mu_sigma(row["f1_fs_mean"], row["f1_fs_std"]),
@@ -97,7 +106,7 @@ def _gt_size(track_df: pd.DataFrame) -> int:
 
 def _build_markdown(run_dir: Path, summary: pd.DataFrame, tracks: list[str]) -> str:
     lines = [
-        "# Report 3.1: Linear-SNR & XOR-Dimensionality Feature Selection Benchmark",
+        "# Report 3.1.1: Linear-SNR & XOR-Dimensionality Feature Selection Benchmark",
         "",
         f"Source: `{run_dir}`",
         "",
@@ -108,10 +117,24 @@ def _build_markdown(run_dir: Path, summary: pd.DataFrame, tracks: list[str]) -> 
         "across three FS algorithms (ANOVA, ExtraTrees, LinearSVC), aggregated across >=3 seeds "
         "(42, 43, 44) as mean +/- std. Each track sweeps its own difficulty knob (SNR for Track 1, "
         "feature dimensionality P for Track 2) and is scored under two feature budgets: "
-        "**Scenario A** (`k=50`, budget-constrained) and **Scenario B** (`k=5`, exact signal matching, "
-        "`k == |GT|`). Since `precision_fs = TP / k`, Scenario A's precision is mathematically capped "
-        "at `5/50 = 0.10` no matter how well FS recovers the true 5-feature support -- Scenario B "
-        "removes that ceiling.",
+        "**Scenario A** (`k=50`, budget-constrained) and **Scenario B** (`k=|GT|`, exact signal "
+        "matching). Since `precision_fs = TP / k`, Scenario A's precision is mathematically capped "
+        "at `|GT|/50` no matter how well FS recovers the true support -- Scenario B removes that "
+        "ceiling, and this report's conclusions center on Scenario B for that reason.",
+        "",
+        "### Changes from Report 3.1",
+        "",
+        "Report 3.1 found two issues that this revision addresses. First, Scenario A (`k=50`) forces "
+        "ExtraTrees to train on up to 45 pure-noise features on top of a 5-feature ground truth in a "
+        "low-sample (`N_train=100`) regime, which overfits and degrades `AUC_AFTER_FS` independent of "
+        "how good the FS selection itself is -- Scenario B, where the budget matches the true signal "
+        "size exactly, is now the primary basis for conclusions. Second, Track 2's 5-way parity XOR "
+        "gave every strict subset of the active features zero marginal mutual information, so ANOVA, "
+        "ExtraTrees, and LinearSVC (all low-order/univariate selectors) collapsed instantly to 0 "
+        "recall/F1 as soon as `P >= 80`, with no gradual difficulty sweep. Track 2 was downgraded to a "
+        "3-way parity XOR (`|GT|=3`, active indices 0,1,2) at the same N=200; the result is a staggered, "
+        "gradual breakdown -- ANOVA and ExtraTrees lose all recall between P=40 and P=80, while "
+        "LinearSVC survives to P=160 -- showing where each algorithm actually fails instead of a wall.",
         "",
     ]
     for track in tracks:
@@ -154,10 +177,11 @@ def main() -> None:
 
     document = Document()
     _style_document(document)
-    title = document.add_heading("Report 3.1: Linear-SNR & XOR-Dimensionality FS Benchmark", level=0)
+    title = document.add_heading("Report 3.1.1: Linear-SNR & XOR-Dimensionality FS Benchmark", level=0)
     title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     document.add_paragraph(
-        "Two clean synthetic tracks, direct multi-seed FS-recovery evaluation, dual FS-budget comparison"
+        "Two clean synthetic tracks, direct multi-seed FS-recovery evaluation, "
+        "Scenario B (k=|GT|) as the primary scenario, 3-way parity XOR dimensionality sweep"
     ).alignment = WD_ALIGN_PARAGRAPH.CENTER
 
     _add_heading(document, "1. Scope and FS-budget comparison", 1)
@@ -166,11 +190,25 @@ def main() -> None:
         "Both tracks fix N=200 with a strict 100 train / 100 test split (exactly 50/50 class-balanced "
         "whenever the label supports it), evaluated with three standard FS algorithms (ANOVA, "
         "ExtraTrees, LinearSVC) across at least 3 seeds, reported as mean +/- std. Feature selection is "
-        "scored under two budgets: Scenario A (k=50, budget-constrained) and Scenario B (k=5, exact "
-        "signal matching, since |GT|=5 in both tracks). Since precision_fs = TP / k, Scenario A's "
-        "precision is mathematically capped at 5/50=0.10 no matter how well FS recovers the true "
-        "support; Scenario B removes that ceiling and shows the F1 achievable once the FS budget "
-        "matches the true signal size.",
+        "scored under two budgets: Scenario A (k=50, budget-constrained) and Scenario B (k=|GT|, exact "
+        "signal matching -- |GT|=5 for Track 1 and |GT|=3 for Track 2). Since precision_fs = TP / k, "
+        "Scenario A's precision is mathematically capped at |GT|/50 no matter how well FS recovers the "
+        "true support; Scenario B removes that ceiling and is the scenario this report's conclusions "
+        "are drawn from, since Scenario A also forces ExtraTrees to train on dozens of pure-noise "
+        "features on top of the true signal in a low-sample (N_train=100) regime, which degrades "
+        "AUC_after_FS independent of FS quality.",
+    )
+    _add_paragraph(
+        document,
+        "Changes from Report 3.1: Track 2 was downgraded from a 5-way to a 3-way parity XOR "
+        "(|GT|=3, active indices 0,1,2; still N=200, 100 train/100 test). Every strict subset of a "
+        "k-way parity's active features carries zero marginal mutual information with the label, which "
+        "made the 5-way version invisible to all three (low-order/univariate) selectors -- they "
+        "collapsed instantly to 0 recall/F1 at P>=80 with no gradual difficulty curve. At 3-way parity, "
+        "the same selectors instead show a staggered breakdown: ANOVA and ExtraTrees lose all recall "
+        "between P=40 and P=80, while LinearSVC survives to P=160 -- a much more informative sweep of "
+        "where each algorithm actually fails. The N=200 setting already produced this gradual curve, so "
+        "the N=1500 fallback was not needed.",
     )
     _add_paragraph(
         document,
@@ -191,10 +229,11 @@ def main() -> None:
             f"Ground-truth support size |GT| = {gt_size}. Scenario A precision ceiling = "
             f"{gt_size}/50 = {gt_size / 50:.2f}. auc_all is an ExtraTrees baseline trained on all "
             f"features (no FS); auc_gt is an oracle ExtraTrees trained strictly on the true {gt_size} "
-            f"active features.",
+            f"active features. Scenario B (k=|GT|={gt_size}) is the primary scenario for this track's "
+            f"conclusions.",
         )
         _add_table(document, _scenario_table(track_df, track, "k50"), "Scenario A: k=50 budget-constrained FS (mean ± std)")
-        _add_table(document, _scenario_table(track_df, track, "k_gt"), "Scenario B: k=|GT| exact signal matching FS (mean ± std)")
+        _add_table(document, _scenario_table(track_df, track, "k_gt"), "Scenario B: k=|GT| exact signal matching FS (mean ± std) -- primary scenario")
         plot_path = run_dir / "plots" / f"{track}_fs_recovery_vs_difficulty.png"
         if plot_path.exists():
             _add_picture(document, plot_path, f"Figure: {TRACK_TITLES.get(track, track)} -- FS recovery vs. difficulty knob.")
